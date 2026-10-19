@@ -528,7 +528,7 @@ std::tuple<bool, std::string, Acc> psfoldNative(const ParOpts& opts, C combine, 
     };
     Acc acc = std::move(identity);
     auto deliver = [&](Out ys) {
-        for (auto& y : ys) acc = combine(acc, y);
+        for (auto& y : ys) acc = combine(std::move(acc), std::move(y));
     };
     auto [ok, msg] = mlcpar::pipeline<A, Out>(opts, pull, compute, deliver, true);
     return {ok, msg, std::move(acc)};
