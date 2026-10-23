@@ -8,11 +8,13 @@
 #include <memory>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -96,9 +98,19 @@ inline std::size_t positive_or(const std::optional<int>& v, std::size_t fallback
     return fallback;
 }
 
+// `workers`, else a positive MORLOC_THREADS, else every core.
 inline std::size_t worker_count(const ParOpts& opts) {
-    unsigned hw = std::thread::hardware_concurrency();
-    return positive_or(opts.workers, hw == 0 ? 1 : static_cast<std::size_t>(hw));
+    std::size_t fallback = 0;
+    if (const char* v = std::getenv("MORLOC_THREADS")) {
+        char* end = nullptr;
+        long k = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && k > 0) fallback = static_cast<std::size_t>(k);
+    }
+    if (fallback == 0) {
+        unsigned hw = std::thread::hardware_concurrency();
+        fallback = hw == 0 ? 1 : static_cast<std::size_t>(hw);
+    }
+    return positive_or(opts.workers, fallback);
 }
 
 // Split [0, n) into work units per the requested schedule. Identical in shape
@@ -532,4 +544,181 @@ std::tuple<bool, std::string, Acc> psfoldNative(const ParOpts& opts, C combine, 
     };
     auto [ok, msg] = mlcpar::pipeline<A, Out>(opts, pull, compute, deliver, true);
     return {ok, msg, std::move(acc)};
+}
+
+
+// Reductions
+// ----------
+//
+// Units own their elements: each batch is cut by the schedule and its pieces
+// moved out, so a summarize that takes a whole list needs no copy. A unit's
+// span is its range of stream indices. The calling thread pulls, dispatches
+// and delivers; workers only summarize.
+
+namespace mlcpar {
+
+// Summaries merged in stream order as a binary counter: two adjacent results
+// of equal rank merge into one of the next rank, so each summary takes part
+// in O(log n) merges. Only associativity is used.
+template <class B>
+class Merges {
+public:
+    template <class G>
+    void push(const G& merge, B b) {
+        std::uint32_t r = 0;
+        while (!stack_.empty() && stack_.back().first == r) {
+            b = merge(stack_.back().second, b);
+            stack_.pop_back();
+            ++r;
+        }
+        stack_.emplace_back(r, std::move(b));
+    }
+
+    template <class G>
+    B finish(const G& merge, B empty) {
+        if (stack_.empty()) return empty;
+        B acc = std::move(stack_[0].second);
+        for (std::size_t i = 1; i < stack_.size(); ++i) acc = merge(acc, stack_[i].second);
+        return acc;
+    }
+
+private:
+    std::vector<std::pair<std::uint32_t, B>> stack_;
+};
+
+// Cut a batch into the schedule's units, moving the elements.
+template <class A>
+std::vector<std::vector<A>> cut(std::vector<A>&& xs, const ParOpts& opts) {
+    std::vector<std::vector<A>> out;
+    for (const auto& [lo, hi] : ranges(xs.size(), opts)) {
+        out.emplace_back(std::make_move_iterator(xs.begin() + lo), std::make_move_iterator(xs.begin() + hi));
+    }
+    return out;
+}
+
+// Run `compute(offset, unit)` over the units of every batch on worker threads
+// and hand each result to `deliver` in stream order, on the calling thread.
+// Reads at most `limit` elements when it is positive. Returns {true, ""} at
+// the end of the stream or {false, msg} after a read failure, once every
+// dispatched unit has been delivered. A failure in a unit or in `deliver`
+// propagates.
+template <class A, class C, class Pull, class Compute, class Deliver>
+std::tuple<bool, std::string> reduce_units(const ParOpts& opts, std::int64_t limit, Pull& pull, Compute compute,
+                                        Deliver deliver) {
+    const std::size_t w = worker_count(opts);
+    std::size_t left = limit > 0 ? static_cast<std::size_t>(limit) : SIZE_MAX;
+    std::uint64_t offset = 0;
+    std::tuple<bool, std::string> status{true, std::string()};
+    auto next = [&]() -> std::optional<std::vector<A>> {
+        if (left == 0) return std::nullopt;
+        auto r = pull();
+        if (!std::get<0>(r)) {
+            status = {false, std::get<1>(r)};
+            return std::nullopt;
+        }
+        auto& xs = std::get<2>(r);
+        if (xs.empty()) return std::nullopt;
+        if (xs.size() > left) xs.resize(left);
+        left -= xs.size();
+        return std::move(xs);
+    };
+
+    if (w <= 1) {
+        while (auto xs = next()) {
+            for (auto& unit : cut(std::move(*xs), opts)) {
+                const std::size_t n = unit.size();
+                deliver(compute(offset, unit));
+                offset += n;
+            }
+        }
+        return status;
+    }
+
+    auto unit_compute = [compute](const std::vector<A>& unit, std::size_t lo, std::size_t) {
+        return std::optional<C>(compute(static_cast<std::uint64_t>(lo), unit));
+    };
+    using Workers = StreamWorkers<A, std::optional<C>>;
+    Workers workers(w, unit_compute);
+    const std::size_t cap = inflight_limit(opts, w);
+
+    std::deque<std::vector<A>> units;
+    bool reading = true;
+    std::exception_ptr failure;
+    std::size_t next_seq = 0, next_out = 0, running = 0;
+    std::map<std::size_t, C> held;
+    for (;;) {
+        while (!failure && next_seq - next_out < cap) {
+            if (units.empty()) {
+                if (!reading) break;
+                auto xs = next();
+                if (!xs) {
+                    reading = false;
+                    break;
+                }
+                for (auto& u : cut(std::move(*xs), opts)) units.push_back(std::move(u));
+                if (units.empty()) continue;
+            }
+            auto unit = std::make_shared<const std::vector<A>>(std::move(units.front()));
+            units.pop_front();
+            const std::size_t n = unit->size();
+            workers.submit({next_seq++, unit, static_cast<std::size_t>(offset), static_cast<std::size_t>(offset + n)});
+            offset += n;
+            ++running;
+        }
+        if (running == 0) break;
+        for (auto& d : workers.wait_done()) {
+            --running;
+            if (d.error) {
+                if (!failure) failure = d.error;
+                workers.abandon();
+                continue;
+            }
+            if (failure || !d.out) continue;
+            held.emplace(d.seq, std::move(*d.out));
+            for (auto it = held.find(next_out); it != held.end() && !failure; it = held.find(next_out)) {
+                C c = std::move(it->second);
+                held.erase(it);
+                ++next_out;
+                try {
+                    deliver(std::move(c));
+                } catch (...) {
+                    failure = std::current_exception();
+                    workers.abandon();
+                }
+            }
+        }
+    }
+    workers.shutdown();
+    if (failure) std::rethrow_exception(failure);
+    return status;
+}
+
+}  // namespace mlcpar
+
+template <class F, class G, class Pull>
+auto psreduceNative(const ParOpts& opts, std::int64_t limit, F summarize, G merge, Pull pull) {
+    using A = typename mlcpar::pulled_batch_t<Pull>::value_type;
+    using B = std::decay_t<decltype(summarize(std::vector<A>{}))>;
+    B empty = summarize(std::vector<A>{});
+    mlcpar::Merges<B> acc;
+    auto [ok, msg] = mlcpar::reduce_units<A, B>(
+        opts, limit, pull, [summarize](std::uint64_t, const std::vector<A>& xs) { return summarize(xs); },
+        [&](B b) { acc.push(merge, std::move(b)); });
+    return std::tuple<bool, std::string, B>(ok, msg, acc.finish(merge, std::move(empty)));
+}
+
+template <class F, class G, class E, class Pull>
+auto psreduceIndexedNative(const ParOpts& opts, F summarize, G merge, E effect, Pull pull) {
+    using A = typename mlcpar::pulled_batch_t<Pull>::value_type;
+    using C = std::decay_t<decltype(summarize(std::uint64_t{0}, std::vector<A>{}))>;
+    using B = std::decay_t<std::tuple_element_t<0, C>>;
+    B empty = std::get<0>(summarize(std::uint64_t{0}, std::vector<A>{}));
+    mlcpar::Merges<B> acc;
+    auto [ok, msg] = mlcpar::reduce_units<A, C>(
+        opts, 0, pull, [summarize](std::uint64_t at, const std::vector<A>& xs) { return summarize(at, xs); },
+        [&](C c) {
+            effect(std::get<1>(c));
+            acc.push(merge, std::move(std::get<0>(c)));
+        });
+    return std::tuple<bool, std::string, B>(ok, msg, acc.finish(merge, std::move(empty)));
 }

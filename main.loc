@@ -21,4 +21,6 @@ source Cpp from "parallel.hpp"
   , "psmapNative"
   , "psfilterNative"
   , "psfoldNative"
+  , "psreduceNative"
+  , "psreduceIndexedNative"
   )
