@@ -8,6 +8,7 @@
 #include <memory>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 // User-mapped types, matching the declarations in parallel/main.loc. Field and
 // tag order are the wire contract: a record is positional and a constructor's
@@ -36,6 +38,10 @@ struct ParOpts {
     ParOrder order;
     std::optional<int> inflight;
 };
+
+#ifndef MORLOC_PAR_RUN
+#error "parallel-cpp needs a morloc C++ pool build, whose morloc_pch.hpp declares mlc::par_run"
+#endif
 
 namespace mlcpar {
 
@@ -98,28 +104,48 @@ inline std::size_t positive_or(const std::optional<int>& v, std::size_t fallback
     return fallback;
 }
 
-// `workers`, else a positive MORLOC_THREADS, else every core.
-inline std::size_t worker_count(const ParOpts& opts) {
-    std::size_t fallback = 0;
-    if (const char* v = std::getenv("MORLOC_THREADS")) {
-        char* end = nullptr;
-        long k = std::strtol(v, &end, 10);
-        if (end != v && *end == '\0' && k > 0) fallback = static_cast<std::size_t>(k);
+// A count written as ASCII digits with optional spaces around it, or 0 when
+// the text is anything else or above 2^63 - 1.
+inline std::uint64_t parse_count(const std::string& text) {
+    const std::size_t lo = text.find_first_not_of(' ');
+    if (lo == std::string::npos) return 0;
+    const std::size_t hi = text.find_last_not_of(' ') + 1;
+    std::uint64_t v = 0;
+    for (std::size_t i = lo; i < hi; ++i) {
+        const char c = text[i];
+        if (c < '0' || c > '9') return 0;
+        const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+        if (v > (static_cast<std::uint64_t>(INT64_MAX) - d) / 10) return 0;
+        v = v * 10 + d;
     }
-    if (fallback == 0) {
-        unsigned hw = std::thread::hardware_concurrency();
-        fallback = hw == 0 ? 1 : static_cast<std::size_t>(hw);
-    }
-    return positive_or(opts.workers, fallback);
+    return v;
 }
 
-// Split [0, n) into work units per the requested schedule. Identical in shape
-// to the Python backend's `_ranges`, and deliberately so: the schedule is part
-// of the module's meaning, not of any one language's implementation.
-inline std::vector<Span> ranges(std::size_t n, const ParOpts& opts) {
+// The CPUs this process may run on: its affinity mask, limited by any cgroup
+// CPU quota, as the runtime reads it at most once a second (WPOOL-11).
+inline std::size_t available_cpus() {
+    return morloc_available_cpus();
+}
+
+// `workers`, else MORLOC_THREADS, else the available CPUs. The rule is
+// specified on `ParOpts.workers` in parallel/main.loc.
+inline std::size_t worker_count(const ParOpts& opts) {
+    if (opts.workers.has_value() && *opts.workers > 0) return static_cast<std::size_t>(*opts.workers);
+    if (const char* v = std::getenv("MORLOC_THREADS")) {
+        const std::uint64_t k = parse_count(v);
+        if (k > 0) return static_cast<std::size_t>(k);
+    }
+    return available_cpus();
+}
+
+// Split [0, n) into work units per the requested schedule, for `workers`
+// workers. Identical in shape to the Python backend's `_ranges`, and
+// deliberately so: the schedule is part of the module's meaning, not of any
+// one language's implementation.
+inline std::vector<Span> ranges(std::size_t n, const ParOpts& opts, std::size_t workers) {
     std::vector<Span> out;
     if (n == 0) return out;
-    const std::size_t w = std::max<std::size_t>(1, worker_count(opts));
+    const std::size_t w = std::max<std::size_t>(1, workers);
 
     if (opts.chunking == ParChunking::EvenChunks) {
         const std::size_t size = (n + w - 1) / w;
@@ -147,20 +173,33 @@ inline std::vector<Span> ranges(std::size_t n, const ParOpts& opts) {
     return out;
 }
 
-// Run `body(span_index)` over every span on a thread pool that pulls from a
-// shared cursor -- which is what makes a shrinking schedule dynamic rather
-// than merely uneven.
+inline std::vector<Span> ranges(std::size_t n, const ParOpts& opts) {
+    return ranges(n, opts, n < 2 ? 1 : worker_count(opts));
+}
+
+// Run `body(span_index)` over every span on up to `workers` threads that pull
+// from a shared cursor -- which is what makes a shrinking schedule dynamic
+// rather than merely uneven.
 //
 // Every worker body is wrapped: an exception escaping a thread's function
 // calls std::terminate, which would take the whole pool down and report a
 // crash instead of the user's error. The first failure is rethrown on the
 // calling thread once the workers have joined.
 template <class Body>
-inline void run_spans(const ParOpts& opts, std::size_t nspans, Body body) {
+inline void run_spans(std::size_t workers, std::size_t nspans, Body body) {
     if (nspans == 0) return;
-    if (nspans == 1) { body(0); return; }
+    if (nspans == 1 || workers <= 1) {
+        for (std::size_t i = 0; i < nspans; ++i) body(i);
+        return;
+    }
+    // The runtime's helpers (WPOOL-1), unless MORLOC_PAR_POOL=0.
+    if (mlc::par_enabled()) {
+        mlc::par_run(nspans, std::min(workers, nspans),
+                     [](void* c, std::size_t i) { (*static_cast<Body*>(c))(i); }, &body);
+        return;
+    }
 
-    const std::size_t nthreads = std::min(std::max<std::size_t>(1, worker_count(opts)), nspans);
+    const std::size_t nthreads = std::min(std::max<std::size_t>(1, workers), nspans);
     std::atomic<std::size_t> cursor{0};
     std::atomic<bool> stop{false};
     std::exception_ptr first;
@@ -197,6 +236,11 @@ inline void run_spans(const ParOpts& opts, std::size_t nspans, Body body) {
     if (first) std::rethrow_exception(first);
 }
 
+template <class Body>
+inline void run_spans(const ParOpts& opts, std::size_t nspans, Body body) {
+    run_spans(nspans < 2 ? std::size_t(1) : worker_count(opts), nspans, std::move(body));
+}
+
 template <class T>
 inline std::vector<T> flatten(std::vector<std::vector<T>>& parts) {
     std::size_t total = 0;
@@ -216,9 +260,10 @@ template <class F, class A>
 auto pmapWith(const ParOpts& opts, F f, const std::vector<A>& xs)
     -> std::vector<std::decay_t<std::invoke_result_t<F, const A&>>> {
     using B = std::decay_t<std::invoke_result_t<F, const A&>>;
-    const auto spans = mlcpar::ranges(xs.size(), opts);
+    const std::size_t w = xs.size() < 2 ? 1 : mlcpar::worker_count(opts);
+    const auto spans = mlcpar::ranges(xs.size(), opts, w);
     std::vector<std::vector<B>> parts(spans.size());
-    mlcpar::run_spans(opts, spans.size(), [&](std::size_t i) {
+    mlcpar::run_spans(w, spans.size(), [&](std::size_t i) {
         const auto [lo, hi] = spans[i];
         parts[i].reserve(hi - lo);
         for (std::size_t j = lo; j < hi; ++j) parts[i].emplace_back(f(xs[j]));
@@ -230,9 +275,10 @@ template <class F, class A>
 auto pconcatMapWith(const ParOpts& opts, F f, const std::vector<A>& xs)
     -> std::decay_t<std::invoke_result_t<F, const A&>> {
     using Out = std::decay_t<std::invoke_result_t<F, const A&>>;
-    const auto spans = mlcpar::ranges(xs.size(), opts);
+    const std::size_t w = xs.size() < 2 ? 1 : mlcpar::worker_count(opts);
+    const auto spans = mlcpar::ranges(xs.size(), opts, w);
     std::vector<Out> parts(spans.size());
-    mlcpar::run_spans(opts, spans.size(), [&](std::size_t i) {
+    mlcpar::run_spans(w, spans.size(), [&](std::size_t i) {
         const auto [lo, hi] = spans[i];
         for (std::size_t j = lo; j < hi; ++j) {
             Out piece = f(xs[j]);
@@ -246,11 +292,12 @@ auto pconcatMapWith(const ParOpts& opts, F f, const std::vector<A>& xs)
 
 template <class P, class A>
 inline std::vector<A> pfilterWith(const ParOpts& opts, P pred, const std::vector<A>& xs) {
-    const auto spans = mlcpar::ranges(xs.size(), opts);
+    const std::size_t w = xs.size() < 2 ? 1 : mlcpar::worker_count(opts);
+    const auto spans = mlcpar::ranges(xs.size(), opts, w);
     // The predicate runs in parallel; the compaction is a sequential pass, so
     // the surviving elements keep their input order without a merge step.
     std::vector<char> keep(xs.size(), 0);
-    mlcpar::run_spans(opts, spans.size(), [&](std::size_t i) {
+    mlcpar::run_spans(w, spans.size(), [&](std::size_t i) {
         const auto [lo, hi] = spans[i];
         for (std::size_t j = lo; j < hi; ++j) keep[j] = pred(xs[j]) ? 1 : 0;
     });
@@ -259,6 +306,84 @@ inline std::vector<A> pfilterWith(const ParOpts& opts, P pred, const std::vector
         if (keep[j]) out.push_back(xs[j]);
     }
     return out;
+}
+
+// An owned input: survivors are moved, not copied, into the result, so `A`
+// needs a move constructor and no assignment.
+template <class P, class A>
+    requires std::is_move_constructible_v<A>
+inline std::vector<A> pfilterWith(const ParOpts& opts, P pred, std::vector<A>&& input) {
+    std::vector<A> xs = std::move(input);
+    const std::size_t w = xs.size() < 2 ? 1 : mlcpar::worker_count(opts);
+    const auto spans = mlcpar::ranges(xs.size(), opts, w);
+    std::vector<char> keep(xs.size(), 0);
+    mlcpar::run_spans(w, spans.size(), [&](std::size_t i) {
+        const auto [lo, hi] = spans[i];
+        for (std::size_t j = lo; j < hi; ++j) keep[j] = pred(std::as_const(xs[j])) ? 1 : 0;
+    });
+    std::size_t kept = 0;
+    for (char k : keep) kept += static_cast<std::size_t>(k);
+    std::vector<A> out;
+    out.reserve(kept);
+    for (std::size_t j = 0; j < xs.size(); ++j) {
+        if (keep[j]) out.push_back(std::move(xs[j]));
+    }
+    return out;
+}
+
+namespace mlcpar {
+
+// The blocks of `pfoldMapBlocks` over n elements are [k * size, (k + 1) *
+// size) cut at n, with size = ceil(n / max_fold_blocks): they depend on n
+// alone. The Python and Rust backends use the same blocks.
+inline constexpr std::size_t max_fold_blocks = 256;
+
+inline std::size_t fold_block_size(std::size_t n) {
+    return (n + max_fold_blocks - 1) / max_fold_blocks;
+}
+
+// The schedule's work units over `nblocks` blocks of `bsize` elements.
+// `chunkSize` counts elements, so a fixed unit holds ceil(chunkSize / bsize)
+// blocks.
+inline std::vector<Span> block_units(std::size_t nblocks, std::size_t bsize, const ParOpts& opts,
+                                     std::size_t w) {
+    ParOpts o = opts;
+    if (o.chunking == ParChunking::FixedChunks) {
+        const std::size_t c = positive_or(opts.chunkSize, 1);
+        o.chunkSize = static_cast<int>((c + bsize - 1) / bsize);
+    }
+    return ranges(nblocks, o, w);
+}
+
+}  // namespace mlcpar
+
+// Map every element of a block into a block-local list and fold it with one
+// `mconcat`, the blocks in parallel; then fold the block results in order.
+template <class F, class C, class A>
+auto pfoldMapBlocks(const ParOpts& opts, F f, C mconcat, const std::vector<A>& xs)
+    -> std::decay_t<std::invoke_result_t<F, const A&>> {
+    using M = std::decay_t<std::invoke_result_t<F, const A&>>;
+    const std::size_t n = xs.size();
+    if (n == 0) return mconcat(std::vector<M>());
+    const std::size_t bsize = mlcpar::fold_block_size(n);
+    const std::size_t nblocks = (n + bsize - 1) / bsize;
+    const std::size_t w = n < 2 ? 1 : mlcpar::worker_count(opts);
+    const auto units = mlcpar::block_units(nblocks, bsize, opts, w);
+    std::vector<std::optional<M>> folded(nblocks);
+    mlcpar::run_spans(w, units.size(), [&](std::size_t u) {
+        for (std::size_t b = units[u].first; b < units[u].second; ++b) {
+            const std::size_t lo = b * bsize;
+            const std::size_t hi = std::min(lo + bsize, n);
+            std::vector<M> ms;
+            ms.reserve(hi - lo);
+            for (std::size_t j = lo; j < hi; ++j) ms.emplace_back(f(xs[j]));
+            folded[b].emplace(mconcat(std::move(ms)));
+        }
+    });
+    std::vector<M> blocks;
+    blocks.reserve(nblocks);
+    for (auto& m : folded) blocks.push_back(std::move(*m));
+    return mconcat(std::move(blocks));
 }
 
 // Streams
@@ -395,7 +520,7 @@ std::tuple<bool, std::string> pipeline(const ParOpts& opts, Pull& pull, Compute 
             auto [ok, msg, xs] = pull();
             if (!ok) return {false, msg};
             if (xs.empty()) return {true, std::string()};
-            for (const auto& [lo, hi] : ranges(xs.size(), opts)) {
+            for (const auto& [lo, hi] : ranges(xs.size(), opts, w)) {
                 Out ys = compute(xs, lo, hi);
                 if (!ys.empty()) deliver(std::move(ys));
             }
@@ -429,7 +554,7 @@ std::tuple<bool, std::string> pipeline(const ParOpts& opts, Pull& pull, Compute 
                     break;
                 }
                 batch = std::make_shared<const std::vector<A>>(std::move(xs));
-                spans = ranges(batch->size(), opts);
+                spans = ranges(batch->size(), opts, w);
                 span_i = 0;
             }
             const auto [lo, hi] = spans[span_i++];
@@ -488,7 +613,7 @@ std::tuple<bool, std::string> psconcatMapNative(const ParOpts& opts, F f, Pull p
         }
         return out;
     };
-    auto deliver = [&sink](Out ys) { sink(ys); };
+    auto deliver = [&sink](Out ys) { sink(std::move(ys)); };
     return mlcpar::pipeline<A, Out>(opts, pull, compute, deliver, opts.order == ParOrder::InputOrder);
 }
 
@@ -503,7 +628,7 @@ std::tuple<bool, std::string> psmapNative(const ParOpts& opts, F f, Pull pull, S
         for (std::size_t j = lo; j < hi; ++j) out.emplace_back(f(xs[j]));
         return out;
     };
-    auto deliver = [&sink](Out ys) { sink(ys); };
+    auto deliver = [&sink](Out ys) { sink(std::move(ys)); };
     return mlcpar::pipeline<A, Out>(opts, pull, compute, deliver, opts.order == ParOrder::InputOrder);
 }
 
@@ -519,7 +644,7 @@ std::tuple<bool, std::string> psfilterNative(const ParOpts& opts, P pred, Pull p
         }
         return out;
     };
-    auto deliver = [&sink](Out ys) { sink(ys); };
+    auto deliver = [&sink](Out ys) { sink(std::move(ys)); };
     return mlcpar::pipeline<A, Out>(opts, pull, compute, deliver, opts.order == ParOrder::InputOrder);
 }
 
@@ -586,11 +711,11 @@ private:
     std::vector<std::pair<std::uint32_t, B>> stack_;
 };
 
-// Cut a batch into the schedule's units, moving the elements.
+// Cut a batch into the schedule's units for `w` workers, moving the elements.
 template <class A>
-std::vector<std::vector<A>> cut(std::vector<A>&& xs, const ParOpts& opts) {
+std::vector<std::vector<A>> cut(std::vector<A>&& xs, const ParOpts& opts, std::size_t w) {
     std::vector<std::vector<A>> out;
-    for (const auto& [lo, hi] : ranges(xs.size(), opts)) {
+    for (const auto& [lo, hi] : ranges(xs.size(), opts, w)) {
         out.emplace_back(std::make_move_iterator(xs.begin() + lo), std::make_move_iterator(xs.begin() + hi));
     }
     return out;
@@ -625,7 +750,7 @@ std::tuple<bool, std::string> reduce_units(const ParOpts& opts, std::int64_t lim
 
     if (w <= 1) {
         while (auto xs = next()) {
-            for (auto& unit : cut(std::move(*xs), opts)) {
+            for (auto& unit : cut(std::move(*xs), opts, w)) {
                 const std::size_t n = unit.size();
                 deliver(compute(offset, unit));
                 offset += n;
@@ -655,7 +780,7 @@ std::tuple<bool, std::string> reduce_units(const ParOpts& opts, std::int64_t lim
                     reading = false;
                     break;
                 }
-                for (auto& u : cut(std::move(*xs), opts)) units.push_back(std::move(u));
+                for (auto& u : cut(std::move(*xs), opts, w)) units.push_back(std::move(u));
                 if (units.empty()) continue;
             }
             auto unit = std::make_shared<const std::vector<A>>(std::move(units.front()));
