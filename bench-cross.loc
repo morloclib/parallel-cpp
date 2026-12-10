@@ -1,4 +1,4 @@
-module bench-cross-parallel-cpp (seqMap, parMap)
+module (seqMap, parMap)
 
 -- The C++ pmap over a Python `spin`: every work unit crosses into the Python
 -- pool, so chunk size sets how often.

@@ -1,5 +1,5 @@
-test-build
-test
+/test/test-build
+/test/test
 bench
 *-build*
 bench-cross

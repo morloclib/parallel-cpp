@@ -1,4 +1,4 @@
-module bench-parallel-cpp (seqMap, parMap, seqFilter, parFilter, seqConcatMap, parConcatMap, seqPayload, parPayload, streamMake, streamNative, streamPure, streamFoldNative, streamFoldPure)
+module (seqMap, parMap, seqFilter, parFilter, seqConcatMap, parConcatMap, seqPayload, parPayload, streamMake, streamNative, streamPure, streamFoldNative, streamFoldPure)
 
 import parallel.bench
 import parallel-cpp

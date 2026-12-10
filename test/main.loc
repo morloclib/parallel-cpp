@@ -1,4 +1,4 @@
-module test-parallel-cpp (test)
+module parallel-cpp.test (test)
 
 import parallel.test (test, synthOpen, synthNext, sinkOpen, sinkPut, sinkBatches)
 import parallel-cpp

@@ -1,11 +1,11 @@
 .PHONY: all clean bench unit
 
 all: unit
-	morloc make -o test test.loc
-	./test
+	cd test && morloc make -o test main.loc
+	test/test
 
 clean:
-	rm -rf test test-build pools/ bench bench-cross *-build* *.dat *.log unit/test_parallel
+	rm -rf test/test test/test-build pools/ bench bench-cross *-build* *.dat *.log unit/test_parallel
 
 bench:
 	bash ../parallel/bench/run.sh cpp
